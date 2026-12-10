@@ -2,6 +2,7 @@ package com.sonar.antitheft
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -51,7 +52,9 @@ object SmsHelper {
         context: Context,
         target: String,
         message: String,
-        subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+        strictSubId: Boolean = false,
+        sentIntent: PendingIntent? = null
     ): Boolean {
         val cleanTarget = target.trim()
         if (cleanTarget.isEmpty()) return false
@@ -61,13 +64,23 @@ object SmsHelper {
             return false
         }
 
-        val smsManager = getSmsManager(context, subId) ?: getSmsManager(context) ?: return false
+        val smsManager = if (strictSubId && subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            getSmsManager(context, subId)
+        } else {
+            getSmsManager(context, subId) ?: getSmsManager(context)
+        } ?: return false
+
         return try {
             val parts = smsManager.divideMessage(message)
             if (parts != null && parts.size > 1) {
-                smsManager.sendMultipartTextMessage(cleanTarget, null, parts, null, null)
+                val sentIntents = sentIntent?.let { pi ->
+                    ArrayList<PendingIntent>(parts.size).apply {
+                        repeat(parts.size) { add(pi) }
+                    }
+                }
+                smsManager.sendMultipartTextMessage(cleanTarget, null, parts, sentIntents, null)
             } else {
-                smsManager.sendTextMessage(cleanTarget, null, message, null, null)
+                smsManager.sendTextMessage(cleanTarget, null, message, sentIntent, null)
             }
             true
         } catch (_: Exception) {
@@ -79,14 +92,44 @@ object SmsHelper {
         context: Context,
         targets: Collection<String>,
         message: String,
-        subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID
-    ) {
+        subId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+        strictSubId: Boolean = false,
+        sentIntentProvider: ((index: Int) -> PendingIntent?)? = null
+    ): Int {
+        var sentCount = 0
         targets.map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-            .forEach { target ->
-                sendSms(context, target, message, subId)
+            .forEachIndexed { index, target ->
+                val sentIntent = sentIntentProvider?.invoke(index)
+                if (sendSms(context, target, message, subId, strictSubId, sentIntent)) {
+                    sentCount++
+                }
             }
+        return sentCount
+    }
+
+    /**
+     * Tries sending to [targets] using each candidate subscription in order (strictly first),
+     * falling back to the default SmsManager if no candidate succeeded.
+     * Returns the subscription ID that dispatched at least one SMS, or null if all failed.
+     */
+    fun sendToTargetsWithFallback(
+        context: Context,
+        targets: Collection<String>,
+        message: String,
+        candidateSubIds: List<Int>
+    ): Int? {
+        for (subId in candidateSubIds) {
+            if (sendToTargets(context, targets, message, subId = subId, strictSubId = true) > 0) {
+                return subId
+            }
+        }
+        return if (sendToTargets(context, targets, message) > 0) {
+            SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        } else {
+            null
+        }
     }
 
     fun getBatterySummary(context: Context): String {

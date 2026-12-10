@@ -3,6 +3,7 @@ package com.sonar.antitheft
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.UserManager
+import android.telephony.SubscriptionManager
 
 object Prefs {
     private const val PREF_NAME = "anti_theft_prefs"
@@ -21,6 +22,11 @@ object Prefs {
     private const val KEY_AUTHORIZED_SIM_IDS = "authorized_sim_ids"
     private const val KEY_SIM_PROTECTION_ARMED = "sim_protection_armed"
     private const val KEY_ALERTED_SIM_IDS = "alerted_sim_ids"
+    private const val KEY_PREFERRED_SUB_ID = "preferred_sub_id"
+    private const val KEY_PENDING_SIM_ALERT_SUB_IDS = "pending_sim_alert_sub_ids"
+    private const val KEY_PENDING_SIM_ALERT_PREFIX = "pending_sim_alert_prefix"
+    private const val KEY_PENDING_SIM_ALERT_STARTED_MS = "pending_sim_alert_started_ms"
+    private const val KEY_LAST_SIM_ALERT_ATTEMPT_MS = "last_sim_alert_attempt_ms"
     private const val KEY_LAST_SHUTDOWN_ALERT_MS = "last_shutdown_alert_ms"
     private const val KEY_LAST_BOOT_ALERT_MS = "last_boot_alert_ms"
     private const val KEY_ALARM_SOUND_URI = "alarm_sound_uri"
@@ -134,6 +140,10 @@ object Prefs {
             .putStringSet(KEY_AUTHORIZED_SIM_IDS, simIds.toSet())
             .putBoolean(KEY_SIM_PROTECTION_ARMED, simIds.isNotEmpty())
             .remove(KEY_ALERTED_SIM_IDS)
+            .remove(KEY_PENDING_SIM_ALERT_SUB_IDS)
+            .remove(KEY_PENDING_SIM_ALERT_PREFIX)
+            .remove(KEY_PENDING_SIM_ALERT_STARTED_MS)
+            .remove(KEY_LAST_SIM_ALERT_ATTEMPT_MS)
             .apply()
     }
 
@@ -148,6 +158,67 @@ object Prefs {
     fun markSimAlerted(context: Context, simId: String) {
         val updated = getAlertedSimIds(context).toMutableSet().apply { add(simId) }
         prefs(context).edit().putStringSet(KEY_ALERTED_SIM_IDS, updated).apply()
+    }
+
+    fun getPreferredSubId(context: Context): Int =
+        prefs(context).getInt(KEY_PREFERRED_SUB_ID, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+
+    fun setPreferredSubId(context: Context, subId: Int) {
+        val editor = prefs(context).edit()
+        if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            editor.remove(KEY_PREFERRED_SUB_ID)
+        } else {
+            editor.putInt(KEY_PREFERRED_SUB_ID, subId)
+        }
+        editor.apply()
+    }
+
+    fun getPendingSimAlertSubIds(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_PENDING_SIM_ALERT_SUB_IDS, emptySet())
+            ?.toSet()
+            ?: emptySet()
+
+    fun getPendingSimAlertPrefix(context: Context): String =
+        prefs(context).getString(KEY_PENDING_SIM_ALERT_PREFIX, "").orEmpty()
+
+    fun getPendingSimAlertStartedMs(context: Context): Long =
+        prefs(context).getLong(KEY_PENDING_SIM_ALERT_STARTED_MS, 0L)
+
+    fun setPendingSimAlert(
+        context: Context,
+        simIds: Collection<String>,
+        prefix: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val cleanIds = simIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (cleanIds.isEmpty()) return
+        val existingIds = getPendingSimAlertSubIds(context)
+        val startedMs = if (existingIds == cleanIds && getPendingSimAlertStartedMs(context) > 0L) {
+            getPendingSimAlertStartedMs(context)
+        } else {
+            nowMs
+        }
+        prefs(context).edit()
+            .putStringSet(KEY_PENDING_SIM_ALERT_SUB_IDS, cleanIds)
+            .putString(KEY_PENDING_SIM_ALERT_PREFIX, prefix)
+            .putLong(KEY_PENDING_SIM_ALERT_STARTED_MS, startedMs)
+            .apply()
+    }
+
+    fun clearPendingSimAlert(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_PENDING_SIM_ALERT_SUB_IDS)
+            .remove(KEY_PENDING_SIM_ALERT_PREFIX)
+            .remove(KEY_PENDING_SIM_ALERT_STARTED_MS)
+            .remove(KEY_LAST_SIM_ALERT_ATTEMPT_MS)
+            .apply()
+    }
+
+    fun getLastSimAlertAttemptMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_SIM_ALERT_ATTEMPT_MS, 0L)
+
+    fun setLastSimAlertAttemptMs(context: Context, timeMs: Long) {
+        prefs(context).edit().putLong(KEY_LAST_SIM_ALERT_ATTEMPT_MS, timeMs).apply()
     }
 
     fun getLastShutdownAlertMs(context: Context): Long =

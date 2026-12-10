@@ -29,6 +29,8 @@ class TrackingService : Service() {
     private var isTracking = false
     private var latestLocation: Location? = null
     private var preferredSubId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+    private var simSwapFailedPrimaryAttempts: Int = 0
+    private var activePendingAlertKey: String = ""
     private var lastLowBatteryAlertMs = 0L
     private lateinit var locationManager: LocationManager
     private var subscriptionManager: SubscriptionManager? = null
@@ -62,6 +64,12 @@ class TrackingService : Service() {
             sendCurrentLocationSms()
             // Repeat every 60 seconds so you get live updates even if GPS took time to lock
             handler.postDelayed(this, 60_000L)
+        }
+    }
+
+    private val simSwapRetryRunnable = object : Runnable {
+        override fun run() {
+            processPendingSimSwapAlert()
         }
     }
 
@@ -112,6 +120,9 @@ class TrackingService : Service() {
         ) ?: SubscriptionManager.INVALID_SUBSCRIPTION_ID
         if (incomingSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
             preferredSubId = incomingSubId
+            Prefs.setPreferredSubId(this, incomingSubId)
+        } else if (preferredSubId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            preferredSubId = Prefs.getPreferredSubId(this)
         }
 
         val notification = buildRecoveryNotification()
@@ -135,6 +146,30 @@ class TrackingService : Service() {
             } else {
                 sendAlertToAllTargets(prefix)
             }
+        } else if (intent?.action == ACTION_PROCESS_SIM_SWAP_ALERT) {
+            scheduleSimSwapRetry(delayMs = SIM_SWAP_RETRY_DELAY_MS)
+            if (System.currentTimeMillis() - Prefs.getLastSimAlertAttemptMs(this) >= SIM_SWAP_RETRY_DELAY_MS) {
+                processPendingSimSwapAlert()
+            }
+        } else if (intent?.action == ACTION_RETRY_SIM_SWAP_ALERT) {
+            val failedSubId = intent.getIntExtra(
+                EXTRA_FAILED_SUB_ID,
+                SubscriptionManager.INVALID_SUBSCRIPTION_ID
+            )
+            val primaryPendingSubId = primaryPendingAlertSubId()
+            if (failedSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID &&
+                failedSubId == primaryPendingSubId
+            ) {
+                simSwapFailedPrimaryAttempts++
+            }
+            val delayMs = if (simSwapFailedPrimaryAttempts >= SimMonitor.MAX_PRIMARY_FAILURES_BEFORE_FALLBACK) {
+                500L
+            } else {
+                SIM_SWAP_FAILURE_BACKOFF_MS
+            }
+            scheduleSimSwapRetry(delayMs = delayMs)
+        } else if (Prefs.getPendingSimAlertSubIds(this).isNotEmpty()) {
+            scheduleSimSwapRetry(delayMs = SIM_SWAP_RETRY_DELAY_MS)
         }
 
         if (!isTracking) {
@@ -179,7 +214,9 @@ class TrackingService : Service() {
             "Data & GPS turned ON (${SmsHelper.getBatterySummary(this)}). Acquiring satellite fix... will retry in 60s."
         }
 
-        SmsHelper.sendToTargets(this, targets, text, preferredSubId)
+        val activeSims = SimMonitor.readActiveSims(this)
+        val candidates = SimMonitor.buildOrderedCandidateSubIds(preferredSubId, activeSims)
+        SmsHelper.sendToTargetsWithFallback(this, targets, text, candidates)
     }
 
     private fun sendAlertToAllTargets(prefix: String) {
@@ -188,12 +225,92 @@ class TrackingService : Service() {
 
         val loc = latestLocation ?: SmsHelper.getBestLastKnownLocation(this)
         val text = SmsHelper.formatLocationAlert(this, prefix, loc)
-        SmsHelper.sendToTargets(this, targets, text, preferredSubId)
+        val activeSims = SimMonitor.readActiveSims(this)
+        val candidates = SimMonitor.buildOrderedCandidateSubIds(preferredSubId, activeSims)
+        SmsHelper.sendToTargetsWithFallback(this, targets, text, candidates)
+    }
+
+    private fun primaryPendingAlertSubId(): Int {
+        val pendingIds = Prefs.getPendingSimAlertSubIds(this)
+        if (pendingIds.isEmpty()) return SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        return if (preferredSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID &&
+            preferredSubId.toString() in pendingIds
+        ) {
+            preferredSubId
+        } else {
+            pendingIds.firstNotNullOfOrNull { it.toIntOrNull() }
+                ?: SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        }
+    }
+
+    private fun scheduleSimSwapRetry(delayMs: Long) {
+        handler.removeCallbacks(simSwapRetryRunnable)
+        handler.postDelayed(simSwapRetryRunnable, delayMs)
+    }
+
+    private fun processPendingSimSwapAlert() {
+        val pendingIds = Prefs.getPendingSimAlertSubIds(this)
+        if (pendingIds.isEmpty()) return
+
+        val pendingKey = pendingIds.sorted().joinToString(",")
+        if (pendingKey != activePendingAlertKey) {
+            activePendingAlertKey = pendingKey
+            simSwapFailedPrimaryAttempts = 0
+        }
+
+        val targets = Prefs.getTrustedNumbers(this)
+        if (targets.isEmpty()) return
+
+        val primarySubId = primaryPendingAlertSubId()
+        if (primarySubId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) return
+
+        val activeSims = SimMonitor.readActiveSims(this)
+        val prefix = Prefs.getPendingSimAlertPrefix(this).ifBlank { "SIM SWAP DETECTED!" }
+        val now = System.currentTimeMillis()
+        val startedMs = Prefs.getPendingSimAlertStartedMs(this).takeIf { it > 0L } ?: now
+        val elapsedMs = (now - startedMs).coerceAtLeast(0L)
+
+        val candidate = SimMonitor.selectSimAlertCandidate(
+            primarySubId = primarySubId,
+            activeSims = activeSims,
+            failedPrimaryAttempts = simSwapFailedPrimaryAttempts,
+            elapsedSinceDetectedMs = elapsedMs,
+            readyCheck = { subId -> SimMonitor.isSimReadyForSms(this, subId) }
+        )
+
+        if (candidate == null) {
+            scheduleSimSwapRetry(SIM_SWAP_RETRY_DELAY_MS)
+            return
+        }
+
+        val dispatched = SimMonitor.dispatchSimSwapAlert(
+            context = this,
+            alertSubId = primarySubId,
+            candidate = candidate,
+            prefix = prefix,
+            targets = targets
+        )
+        if (!dispatched && !candidate.isFallback) {
+            simSwapFailedPrimaryAttempts++
+        }
+
+        // Keep a safety watchdog scheduled until SystemEventReceiver confirms Activity.RESULT_OK
+        val nextDelayMs = if (elapsedMs >= SimMonitor.PRIMARY_FALLBACK_DELAY_MS) {
+            SIM_SWAP_SLOW_RETRY_DELAY_MS
+        } else {
+            SIM_SWAP_RETRY_DELAY_MS
+        }
+        scheduleSimSwapRetry(nextDelayMs)
     }
 
     private fun stopTracking() {
         isTracking = false
+        preferredSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        simSwapFailedPrimaryAttempts = 0
+        activePendingAlertKey = ""
         Prefs.setTrackingActive(this, false)
+        Prefs.setPreferredSubId(this, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+        Prefs.clearPendingSimAlert(this)
         Prefs.clearReplyNumbers(this)
         handler.removeCallbacksAndMessages(null)
         try {
@@ -253,10 +370,16 @@ class TrackingService : Service() {
         const val NOTIF_ID = 9001
         const val ACTION_STOP = "com.sonar.antitheft.STOP_TRACKING"
         const val ACTION_SEND_IMMEDIATE_ALERT = "com.sonar.antitheft.SEND_IMMEDIATE_ALERT"
+        const val ACTION_PROCESS_SIM_SWAP_ALERT = "com.sonar.antitheft.PROCESS_SIM_SWAP_ALERT"
+        const val ACTION_RETRY_SIM_SWAP_ALERT = "com.sonar.antitheft.RETRY_SIM_SWAP_ALERT"
         const val EXTRA_REPLY_NUMBER = "reply_number"
         const val EXTRA_SUB_ID = "sub_id"
+        const val EXTRA_FAILED_SUB_ID = "failed_sub_id"
         const val EXTRA_ALERT_PREFIX = "alert_prefix"
         const val EXTRA_ALERT_DELAY_MS = "alert_delay_ms"
         private const val LOW_BATTERY_DEBOUNCE_MS = 5 * 60 * 1_000L
+        private const val SIM_SWAP_RETRY_DELAY_MS = 8_000L
+        private const val SIM_SWAP_FAILURE_BACKOFF_MS = 5_000L
+        private const val SIM_SWAP_SLOW_RETRY_DELAY_MS = 20_000L
     }
 }

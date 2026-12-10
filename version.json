@@ -1,6 +1,6 @@
 {
-  "versionCode": 2,
-  "versionName": "1.1",
-  "changelog": "- Shutdown and reboot SMS fixes\n- Per-app siren audio picker\n- In-app update checker\n- Removed hardcoded default SMS keywords",
-  "apkUrl": "https://github.com/LeoBenDavi/antitheft-releases/releases/download/v1.1/app-release.apk"
+  "versionCode": 3,
+  "versionName": "1.2",
+  "changelog": "- Reliable SIM-swap alerts sent via the new SIM with network-readiness retry\n- Automatic fallback to 2nd active SIM when needed\n- Persisted swapped SIM across restarts and reboots",
+  "apkUrl": "https://github.com/LeoBenDavi/antitheft-releases/releases/download/v1.2/app-release.apk"
 }

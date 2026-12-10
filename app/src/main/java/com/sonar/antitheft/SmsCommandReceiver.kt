@@ -40,6 +40,8 @@ class SmsCommandReceiver : BroadcastReceiver() {
 
                     Prefs.setAlarmActive(context, false)
                     Prefs.setTrackingActive(context, false)
+                    Prefs.setPreferredSubId(context, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+                    Prefs.clearPendingSimAlert(context)
                     Prefs.clearReplyNumbers(context)
                     AlarmController.stopAlarm()
 

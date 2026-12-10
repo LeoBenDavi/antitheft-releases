@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.telephony.SubscriptionManager
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -247,6 +248,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnStopAll).setOnClickListener {
             Prefs.setAlarmActive(this, false)
             Prefs.setTrackingActive(this, false)
+            Prefs.setPreferredSubId(this, SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+            Prefs.clearPendingSimAlert(this)
             Prefs.clearReplyNumbers(this)
             AlarmController.stopAlarm()
             stopService(Intent(this, AlarmService::class.java))

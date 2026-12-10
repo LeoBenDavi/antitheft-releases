@@ -1,8 +1,10 @@
 package com.sonar.antitheft
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
 
 /**
@@ -23,6 +25,8 @@ class SystemEventReceiver : BroadcastReceiver() {
             ACTION_QUICKBOOT_POWEROFF -> handleShutdown(context)
 
             Intent.ACTION_BATTERY_LOW -> handleLowBattery(context)
+
+            ACTION_SIM_ALERT_SENT -> handleSimAlertSent(context, intent)
         }
     }
 
@@ -114,7 +118,54 @@ class SystemEventReceiver : BroadcastReceiver() {
         SmsHelper.sendToTargets(context, targets, msg)
     }
 
+    private fun handleSimAlertSent(context: Context, intent: Intent) {
+        val alertSubId = intent.getIntExtra(
+            EXTRA_ALERT_SUB_ID,
+            SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        )
+        val usedSubId = intent.getIntExtra(
+            EXTRA_USED_SUB_ID,
+            SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        )
+        val isFallback = intent.getBooleanExtra(EXTRA_IS_FALLBACK, false)
+
+        if (resultCode == Activity.RESULT_OK) {
+            val pendingIds = Prefs.getPendingSimAlertSubIds(context).toMutableSet()
+            if (alertSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                pendingIds.add(alertSubId.toString())
+            }
+            pendingIds.forEach { Prefs.markSimAlerted(context, it) }
+            Prefs.clearPendingSimAlert(context)
+
+            if (isFallback && usedSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                Prefs.setPreferredSubId(context, usedSubId)
+                try {
+                    val updateSubIntent = Intent(context, TrackingService::class.java).apply {
+                        putExtra(TrackingService.EXTRA_SUB_ID, usedSubId)
+                    }
+                    ContextCompat.startForegroundService(context, updateSubIntent)
+                } catch (_: Exception) {
+                }
+            }
+            return
+        }
+
+        if (Prefs.getPendingSimAlertSubIds(context).isEmpty()) return
+        try {
+            val retryIntent = Intent(context, TrackingService::class.java).apply {
+                action = TrackingService.ACTION_RETRY_SIM_SWAP_ALERT
+                putExtra(TrackingService.EXTRA_FAILED_SUB_ID, usedSubId)
+            }
+            ContextCompat.startForegroundService(context, retryIntent)
+        } catch (_: Exception) {
+        }
+    }
+
     companion object {
+        const val ACTION_SIM_ALERT_SENT = "com.sonar.antitheft.SIM_ALERT_SENT"
+        const val EXTRA_ALERT_SUB_ID = "alert_sub_id"
+        const val EXTRA_USED_SUB_ID = "used_sub_id"
+        const val EXTRA_IS_FALLBACK = "is_fallback"
         private const val ACTION_SIM_STATE_CHANGED = "android.intent.action.SIM_STATE_CHANGED"
         private const val ACTION_CARRIER_CONFIG_CHANGED =
             "android.telephony.action.CARRIER_CONFIG_CHANGED"
